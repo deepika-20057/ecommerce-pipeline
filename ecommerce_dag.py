@@ -14,21 +14,30 @@ def consume_orders():
     if raw.exists():
         with open(raw, newline="") as f:
             for row in csv.DictReader(f):
-                orders[row["order_id"]] = row
+                if row.get("order_id"):
+                    orders[row["order_id"]] = row
     consumer = KafkaConsumer(
         "orders",
         bootstrap_servers="ecommerce-kafka:9094",
         auto_offset_reset="earliest",
         enable_auto_commit=False,
         consumer_timeout_ms=10000,
-        value_deserializer=lambda v: json.loads(v.decode("utf-8")),
     )
     count = 0
+    skipped = 0
+    needed = ("order_id", "time", "product", "qty", "price")
     for message in consumer:
-        orders[str(message.value["order_id"])] = message.value
+        try:
+            order = json.loads(message.value.decode("utf-8"))
+        except (ValueError, AttributeError):
+            order = None
+        if not isinstance(order, dict) or not all(order.get(k) for k in needed):
+            skipped += 1
+            continue
+        orders[str(order["order_id"])] = order
         count += 1
     consumer.close()
-    print("Kafka messages:", count)
+    print("Kafka messages:", count, "Skipped:", skipped)
     if not orders:
         raise ValueError("No orders")
     fields = list(dict.fromkeys(k for row in orders.values() for k in row))
