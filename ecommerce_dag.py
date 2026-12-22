@@ -1,10 +1,43 @@
 import csv
+import json
 from datetime import datetime
 from pathlib import Path
 from airflow.sdk import DAG
 from airflow.providers.standard.operators.python import PythonOperator
 
 FOLDER = Path(__file__).parent
+
+def consume_orders():
+    from kafka import KafkaConsumer
+    raw = FOLDER / "orders_raw.csv"
+    orders = {}
+    if raw.exists():
+        with open(raw, newline="") as f:
+            for row in csv.DictReader(f):
+                orders[row["order_id"]] = row
+    consumer = KafkaConsumer(
+        "orders",
+        bootstrap_servers="ecommerce-kafka:9094",
+        auto_offset_reset="earliest",
+        enable_auto_commit=False,
+        consumer_timeout_ms=10000,
+        value_deserializer=lambda v: json.loads(v.decode("utf-8")),
+    )
+    count = 0
+    for message in consumer:
+        orders[str(message.value["order_id"])] = message.value
+        count += 1
+    consumer.close()
+    print("Kafka messages:", count)
+    if not orders:
+        raise ValueError("No orders")
+    fields = list(dict.fromkeys(k for row in orders.values() for k in row))
+    temp = FOLDER / "orders_raw.tmp"
+    with open(temp, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(orders.values())
+    temp.replace(raw)
 
 def clean_orders():
     seen = {}
@@ -28,7 +61,8 @@ def daily_report():
     for (day, product), amount in sorted(totals.items()):
         print(day, product, amount)
 
-with DAG("ecommerce_dag", start_date=datetime(2026, 12, 1), schedule=None, catchup=False):
+with DAG("ecommerce_dag", start_date=datetime(2026, 12, 1), schedule="@hourly", catchup=False):
+    consume = PythonOperator(task_id="consume_orders", python_callable=consume_orders)
     clean = PythonOperator(task_id="clean_orders", python_callable=clean_orders)
     report = PythonOperator(task_id="daily_report", python_callable=daily_report)
-    clean >> report
+    consume >> clean >> report
